@@ -20,8 +20,24 @@ class ModelRouter:
         self.openai = AsyncOpenAI(api_key=self.openai_key) if self.openai_key else None
 
     async def technical_extraction(self, content: str) -> str:
-        # Mock mode: Just return content as-is (no AI processing)
-        return content
+        if not self.anthropic:
+            return content
+
+        try:
+            response = await self.anthropic.messages.create(
+                model=ANTHROPIC_MODEL,
+                max_tokens=1800,
+                temperature=0.2,
+                system=(
+                    "You are extracting clean technical markdown. Preserve code blocks,"
+                    " keep headings, and remove noise. Return markdown only."
+                ),
+                messages=[{"role": "user", "content": content}],
+            )
+        except Exception:
+            return content
+
+        return _anthropic_text(response) or content
 
     async def social_hook_generation(
         self,
@@ -31,59 +47,133 @@ class ModelRouter:
         length: str | None = None,
         source_url: str | None = None,
     ) -> WaterfallOutput:
-        # Mock mode: Smarter rule-based formatting without API calls.
-        cleaned, code_blocks = _extract_code_blocks(extracted_markdown)
-        sections, title = _parse_sections(cleaned)
-        url = source_url or _extract_first_url(extracted_markdown)
-        style = _normalize_style(style_preset)
-        target_audience = _normalize_audience(audience)
-        length_setting = _normalize_length(length)
+        if not self.openai:
+            return _build_mock_output(extracted_markdown, style_preset, audience, length, source_url)
 
-        if not sections:
-            return WaterfallOutput(
-                linkedin_carousel=[
-                    {
-                        "text": cleaned.strip()[:500] or "TechFlow summary placeholder",
-                        "image_prompt": "Futuristic technical overview",
-                    }
+        prompt = _build_openai_prompt(extracted_markdown, style_preset, audience, length, source_url)
+
+        try:
+            response = await self.openai.chat.completions.create(
+                model=OPENAI_HOOK_MODEL,
+                response_format={"type": "json_object"},
+                temperature=0.4,
+                messages=[
+                    {"role": "system", "content": "Return only valid JSON."},
+                    {"role": "user", "content": prompt},
                 ],
-                twitter_thread=["Check out this technical content!"],
-                newsletter_summary="## Technical Content Summary\n\nNo content found."
             )
+            message = response.choices[0].message.content or "{}"
+            payload = json.loads(message)
+            return WaterfallOutput.model_validate(payload)
+        except Exception:
+            return _build_mock_output(extracted_markdown, style_preset, audience, length, source_url)
 
-        project_title = title or sections[0]["title"] or "Project"
-        scored = _score_sections(sections)
-        selected = _select_sections(scored)
-        bullets = _collect_bullets(selected, limit=12)
-        summary = _build_summary(selected, fallback=project_title)
 
-        carousel = _build_linkedin_carousel(
-            project_title,
-            selected,
-            bullets,
-            url,
-            style,
-            target_audience,
-            length_setting,
-        )
-        thread = _build_twitter_thread(project_title, summary, selected, url, style, target_audience, length_setting)
-        newsletter = _build_newsletter(
-            project_title,
-            summary,
-            selected,
-            bullets,
-            code_blocks,
-            url,
-            style,
-            target_audience,
-            length_setting,
-        )
+def _build_openai_prompt(
+    extracted_markdown: str,
+    style_preset: str | None,
+    audience: str | None,
+    length: str | None,
+    source_url: str | None,
+) -> str:
+    url = source_url or _extract_first_url(extracted_markdown) or ""
+    style = _normalize_style(style_preset)
+    target_audience = _normalize_audience(audience)
+    length_setting = _normalize_length(length)
 
+    return (
+        "Generate a social media waterfall from the markdown below.\n\n"
+        "Return JSON with this schema:\n"
+        "{\n"
+        "  \"linkedin_carousel\": [{\"text\": string, \"image_prompt\": string}],\n"
+        "  \"twitter_thread\": [string],\n"
+        "  \"newsletter_summary\": string\n"
+        "}\n\n"
+        f"Style preset: {style}\n"
+        f"Audience: {target_audience}\n"
+        f"Length: {length_setting}\n"
+        f"Source URL: {url or 'n/a'}\n\n"
+        "Rules:\n"
+        "- Preserve code blocks in the newsletter summary if present.\n"
+        "- Keep each twitter thread entry <= 280 chars.\n"
+        "- Provide 4-8 LinkedIn slides depending on length.\n"
+        "- Keep outputs concise and production-ready.\n\n"
+        "Markdown:\n"
+        f"{extracted_markdown}"
+    )
+
+
+def _build_mock_output(
+    extracted_markdown: str,
+    style_preset: str | None,
+    audience: str | None,
+    length: str | None,
+    source_url: str | None,
+) -> WaterfallOutput:
+    cleaned, code_blocks = _extract_code_blocks(extracted_markdown)
+    sections, title = _parse_sections(cleaned)
+    url = source_url or _extract_first_url(extracted_markdown)
+    style = _normalize_style(style_preset)
+    target_audience = _normalize_audience(audience)
+    length_setting = _normalize_length(length)
+
+    if not sections:
         return WaterfallOutput(
-            linkedin_carousel=carousel,
-            twitter_thread=thread,
-            newsletter_summary=newsletter,
+            linkedin_carousel=[
+                {
+                    "text": cleaned.strip()[:500] or "FlowPost summary placeholder",
+                    "image_prompt": "Futuristic technical overview",
+                }
+            ],
+            twitter_thread=["Check out this technical content!"],
+            newsletter_summary="## Technical Content Summary\n\nNo content found.",
         )
+
+    project_title = title or sections[0]["title"] or "Project"
+    scored = _score_sections(sections)
+    selected = _select_sections(scored)
+    bullets = _collect_bullets(selected, limit=12)
+    summary = _build_summary(selected, fallback=project_title)
+
+    carousel = _build_linkedin_carousel(
+        project_title,
+        selected,
+        bullets,
+        url,
+        style,
+        target_audience,
+        length_setting,
+    )
+    thread = _build_twitter_thread(project_title, summary, selected, url, style, target_audience, length_setting)
+    newsletter = _build_newsletter(
+        project_title,
+        summary,
+        selected,
+        bullets,
+        code_blocks,
+        url,
+        style,
+        target_audience,
+        length_setting,
+    )
+
+    return WaterfallOutput(
+        linkedin_carousel=carousel,
+        twitter_thread=thread,
+        newsletter_summary=newsletter,
+    )
+
+
+def _anthropic_text(response: object) -> str:
+    content = getattr(response, "content", None)
+    if not content:
+        return ""
+    parts: list[str] = []
+    for item in content:
+        text = getattr(item, "text", None)
+        if text:
+            parts.append(text)
+    return "\n".join(parts).strip()
 
 
 def _extract_code_blocks(text: str) -> tuple[str, list[str]]:
@@ -359,7 +449,7 @@ def _build_newsletter(
     lines.append(f"- {_cta_templates(url, style, audience)[-1]}")
     lines.append("")
     lines.append("---")
-    lines.append("Generated by TechFlow")
+    lines.append("Generated by FlowPost")
 
     return "\n".join(lines)
 
