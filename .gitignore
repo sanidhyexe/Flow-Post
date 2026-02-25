@@ -1,0 +1,6 @@
+node_modules/
+apps/worker/.venv/
+apps/web/.next/
+**/__pycache__/
+.env
+Saas/
